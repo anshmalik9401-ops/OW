@@ -378,6 +378,33 @@ class OutputCleanupTests(unittest.TestCase):
 
 
 class UploadEmailTests(unittest.TestCase):
+    def test_pending_row_requires_exact_record_number(self):
+        self.assertTrue(
+            Upload_consent.row_contains_number(
+                "Consent to be Uploaded 9876543210",
+                "9876543210",
+            )
+        )
+        self.assertFalse(
+            Upload_consent.row_contains_number(
+                "Consent to be Uploaded 19876543210",
+                "9876543210",
+            )
+        )
+
+    def test_pre_submit_check_uses_target_field_not_other_page_numbers(self):
+        page = MagicMock()
+        page.locator.return_value.input_value.return_value = "9876543210"
+        page.evaluate.return_value = "Attached 9876543210.png"
+
+        problems = Upload_consent.verify_before_submit(
+            page,
+            "9876543210",
+            Path("9876543210.png"),
+        )
+
+        self.assertEqual(problems, [])
+
     def test_duplicate_pending_rows_are_each_eligible_for_upload(self):
         pending = ["9876543210", "9876543210", "1234567890"]
         blocked = {}

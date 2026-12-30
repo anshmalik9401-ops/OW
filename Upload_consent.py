@@ -91,7 +91,7 @@ def build_file_index():
 def find_file(number):
     c = FILE_INDEX.get(number, [])
     if not c:
-        return None, "output/ me file nahi mili"
+        return None, "matching output image nahi mili; correct image/output file add karke retry karein"
     exact = [f for f in c if f.stem == number]
     if len(exact) == 1:
         return exact[0], ""
@@ -235,6 +235,10 @@ def pending_numbers(page, status=None):
     except Exception as e:
         print("  rows padhne me dikkat:", str(e)[:100])
         return []
+
+
+def row_contains_number(row_text, number):
+    return re.search(rf"(?<!\d){re.escape(number)}(?!\d)", row_text) is not None
 
 
 def next_unhandled_number(numbers, blocked_counts):
@@ -573,9 +577,6 @@ def verify_before_submit(page, number, file):
     typed = (page.locator(CONSENT_FIELD).input_value() or "").strip()
     if typed != number:
         problems.append(f"'Consent uploaded for' me '{typed}' hai, chahiye '{number}'")
-    still, vals = popup_ready(page, number, timeout_s=1)
-    if not still:
-        problems.append(f"popup me row ka number nahi dikh raha, dikha: {vals}")
     text = page.evaluate(
         """() => {
           const f = document.querySelector('input[name="Uploaded_MSISDN"]');
@@ -592,35 +593,24 @@ def verify_before_submit(page, number, file):
     return problems
 
 
-def popup_ready(page, number, timeout_s=6):
-    end = time.time() + timeout_s
-    vals = []
-    while time.time() < end:
-        vals = page.evaluate(
-            "() => [...document.querySelectorAll('input')]"
-            ".filter(i => i.name !== 'Uploaded_MSISDN' && i.type !== 'file' && i.getClientRects().length)"
-            ".map(i => (i.value || '').trim())"
-        )
-        if number in vals:
-            return True, vals
-        page.wait_for_timeout(250)
-    return False, vals
-
-
 def process_one(page, number, dry_run, confirm=False, status=None):
     file, note = find_file(number)
     if not file:
-        log(number, "", "SKIP", note)
+        log(number, "", "SKIP", note or "output/ me file nahi mili")
         return "skip"
     if file.stat().st_size > MAX_SIZE:
         log(number, file.name, "SKIP", "file 5 MB se badi hai")
         return "skip"
 
-    row = page.locator("tr[role=row]").filter(has_text=number)
+    row = page.locator("tr[role=row]:visible").filter(has_text=number)
     if status:
         row = row.filter(has_text=status)
     row = row.first
     row.wait_for(state="visible", timeout=6000)
+    row_text = row.inner_text(timeout=3000)
+    if not row_contains_number(row_text, number):
+        log(number, file.name, "ERROR", "selected visible row does not contain the exact record number")
+        return "error"
     btn = row.locator(BUTTON_CSS).first
     btn.scroll_into_view_if_needed()
     try:
@@ -629,12 +619,6 @@ def process_one(page, number, dry_run, confirm=False, status=None):
         btn.click(timeout=4000, force=True)
     consent_for = page.locator(CONSENT_FIELD)
     consent_for.wait_for(state="visible", timeout=10000)
-
-    ok_popup, vals = popup_ready(page, number)
-    if not ok_popup:
-        log(number, file.name, "ERROR", f"popup me row ka number nahi aaya, dikha: {vals}")
-        close_popup(page)
-        return "error"
 
     consent_for.click()
     consent_for.fill("")
@@ -673,7 +657,13 @@ def process_one(page, number, dry_run, confirm=False, status=None):
         log(number, file.name, "OK", "; ".join(dialog_messages))
         return "ok"
     except Exception:
-        log(number, file.name, "ERROR", "Submit ke baad popup band nahi hua " + "; ".join(dialog_messages))
+        log(
+            number,
+            file.name,
+            "ERROR",
+            "Submit ke baad result confirm nahi hua; portal status check karein before retry. "
+            + "; ".join(dialog_messages),
+        )
         close_popup(page)
         return "error"
 
