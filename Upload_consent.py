@@ -237,6 +237,15 @@ def pending_numbers(page, status=None):
         return []
 
 
+def next_unhandled_number(numbers, blocked_counts):
+    seen = {}
+    for number in numbers:
+        seen[number] = seen.get(number, 0) + 1
+        if seen[number] > blocked_counts.get(number, 0):
+            return number
+    return None
+
+
 def wait_for_grid(page, status, timeout_s=15):
     start = time.time()
     while time.time() - start < timeout_s:
@@ -281,24 +290,20 @@ def click_go(page, status):
     return ok
 
 
-def sync_grid(page, status, number, timeout_s=15):
+def sync_grid(page, status, number, previous_count, timeout_s=15):
     start = time.time()
     go_at = None
     while time.time() - start < timeout_s:
-        nums = pending_numbers(page, status)
-        if number not in nums:
-            if nums:
-                page.wait_for_timeout(300)
-                return True
-            page.wait_for_timeout(2500)
-            return bool(pending_numbers(page, status))
+        current_count = pending_numbers(page, status).count(number)
+        if current_count < previous_count:
+            return True
         if go_at is None and time.time() - start > 2.5:
             press_go(page)
             go_at = time.time()
         if go_at is not None and time.time() - go_at > 5:
-            return True
+            return False
         page.wait_for_timeout(400)
-    return bool(pending_numbers(page, status))
+    return False
 
 
 NEXT_FALLBACKS = (
@@ -602,7 +607,7 @@ def popup_ready(page, number, timeout_s=6):
     return False, vals
 
 
-def process_one(page, number, dry_run, confirm=False):
+def process_one(page, number, dry_run, confirm=False, status=None):
     file, note = find_file(number)
     if not file:
         log(number, "", "SKIP", note)
@@ -611,7 +616,10 @@ def process_one(page, number, dry_run, confirm=False):
         log(number, file.name, "SKIP", "file 5 MB se badi hai")
         return "skip"
 
-    row = page.locator("tr[role=row]").filter(has_text=number).first
+    row = page.locator("tr[role=row]").filter(has_text=number)
+    if status:
+        row = row.filter(has_text=status)
+    row = row.first
     row.wait_for(state="visible", timeout=6000)
     btn = row.locator(BUTTON_CSS).first
     btn.scroll_into_view_if_needed()
@@ -693,7 +701,7 @@ def main():
         page = get_page(p)
         wait_for_login(page, login_email)
 
-        handled, stats, tried = set(), {"ok": 0, "skip": 0, "error": 0, "dry": 0}, 0
+        stats, tried = {"ok": 0, "skip": 0, "error": 0, "dry": 0}, 0
         for status in TARGET_STATUSES:
             try:
                 if args.limit and tried >= args.limit:
@@ -702,21 +710,29 @@ def main():
                 if not load_status(page, status):
                     print("  is option me koi row nahi mili / select nahi hua, aage badh raha hoon")
                     continue
+                blocked_counts = {}
                 while True:
                     if args.limit and tried >= args.limit:
                         break
-                    todo = [n for n in pending_numbers(page, status) if n not in handled]
-                    if not todo:
+                    visible_numbers = pending_numbers(page, status)
+                    number = next_unhandled_number(visible_numbers, blocked_counts)
+                    if number is None:
                         if go_next_page(page, status):
                             print("  is page ki saari rows ho chuki (skip/upload), agle page par gaya")
+                            blocked_counts.clear()
                             continue
                         print(f"  '{status}' me ab koi nayi row ya agla page nahi mila, aage badh raha hoon")
                         break
-                    number = todo[0]
-                    handled.add(number)
+                    previous_count = visible_numbers.count(number)
                     print(f"-> {number}")
                     try:
-                        res = process_one(page, number, args.dry_run, args.confirm)
+                        res = process_one(
+                            page,
+                            number,
+                            args.dry_run,
+                            args.confirm,
+                            status=status,
+                        )
                     except Exception as e:
                         log(number, "", "ERROR", str(e)[:200])
                         try:
@@ -728,7 +744,10 @@ def main():
                     if res in ("ok", "dry", "error"):
                         tried += 1
                     if res == "ok":
-                        sync_grid(page, status, number)
+                        if not sync_grid(page, status, number, previous_count):
+                            blocked_counts[number] = blocked_counts.get(number, 0) + 1
+                    else:
+                        blocked_counts[number] = blocked_counts.get(number, 0) + 1
             except KeyboardInterrupt:
                 print("\nCtrl+C: rok diya.")
                 break

@@ -8,12 +8,30 @@ import csv
 import io
 import re
 import math
+import shutil
 import sys
 import importlib
 from pathlib import Path
-from datetime import datetime, timedelta
 from tkinter import filedialog
 import pyperclip
+
+from date_utils import random_past_weekday_date
+
+
+def clear_output_directory(output_dir: Path) -> None:
+    if output_dir.is_symlink():
+        raise RuntimeError(f"Refusing to clear linked output directory: {output_dir}")
+    if not output_dir.exists():
+        return
+    if not output_dir.is_dir():
+        raise NotADirectoryError(f"Output path is not a directory: {output_dir}")
+
+    for path in output_dir.iterdir():
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+
 
 class PhoneNumberGenerator:
     DATA_FILE = (Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent) / "data.txt"
@@ -214,21 +232,7 @@ class PhoneNumberGenerator:
         self.status_label.pack(side=tk.BOTTOM, fill='x', padx=20, pady=5)
 
     def generate_valid_date(self, used_dates):
-        today = datetime.now().date()
-
-        for _ in range(100):
-            days_back = random.randint(0, 60)
-            random_date = today - timedelta(days=days_back)
-
-            if random_date.weekday() != 6:
-                date_str = random_date.strftime('%Y-%m-%d')
-                if date_str not in used_dates:
-                    return date_str
-
-        date = today - timedelta(days=1)
-        while date.weekday() == 6:
-            date -= timedelta(days=1)
-        return date.strftime('%Y-%m-%d')
+        return random_past_weekday_date(used_dates=used_dates)
 
     def generate_records(self):
         try:
@@ -271,18 +275,23 @@ class PhoneNumberGenerator:
 
             output = self.format_output(records)
             try:
+                clear_output_directory(self.DATA_FILE.parent / "output")
                 with self.DATA_FILE.open("w", encoding="utf-8", newline="") as destination:
                     destination.write(output)
                 save_ok = True
             except Exception as save_err:
-                messagebox.showerror("Save Error", f"Records could not be saved to data.txt:\n{save_err}")
+                messagebox.showerror(
+                    "Save Error",
+                    f"Previous output could not be cleared or new data could not be saved:\n{save_err}",
+                )
                 save_ok = False
 
             if save_ok:
                 self.show_import_summary(records, rejected_rows)
                 self.status_label.config(
                     text=(
-                        f"✅ Imported {len(records)} records; {len(rejected_rows)} rejected — "
+                        f"✅ Imported {len(records)} records; {len(rejected_rows)} rejected; "
+                        f"previous output cleared — "
                         f"{self.DATA_FILE.name} replaced with new data"
                     ),
                     fg='#27ae60'
@@ -293,6 +302,7 @@ class PhoneNumberGenerator:
                     "Import complete",
                     f"Records imported: {len(records)}\n"
                     f"Rejected: {len(rejected_rows)}\n"
+                    "Previous output (screenshots, reports, and logs) cleared.\n"
                     f"Previous data replaced in: {self.DATA_FILE}"
                 )
                 self.root.destroy()
@@ -388,7 +398,6 @@ class PhoneNumberGenerator:
             category_index = headers.index("category")
             parsed = []
             rejected = []
-            seen = set()
             for row_number, values in enumerate(rows, start=2):
                 values = list(values)
                 number_value = values[number_index] if number_index < len(values) else None
@@ -406,10 +415,6 @@ class PhoneNumberGenerator:
                 if not category:
                     rejected.append(f"Row {row_number}: empty Category for {number}")
                     continue
-                if number in seen:
-                    rejected.append(f"Row {row_number}: duplicate number {number} in uploaded file")
-                    continue
-                seen.add(number)
                 parsed.append({'Number': number, 'Category': category, 'row': row_number})
             return parsed, rejected
         finally:
@@ -419,7 +424,6 @@ class PhoneNumberGenerator:
     def parse_pasted_numbers(self, input_data):
         rows = []
         rejected = []
-        seen = set()
         for row_number, line in enumerate(input_data.splitlines(), start=1):
             if not line.strip():
                 continue
@@ -444,10 +448,6 @@ class PhoneNumberGenerator:
             category = re.sub(r'[\t,;|]+', ' ', category)
             category = re.sub(r'\s+', ' ', category).strip(' :-')
             category = category or 'Real Estate'
-            if number in seen:
-                rejected.append(f"Line {row_number}: duplicate number {number} in input")
-                continue
-            seen.add(number)
             rows.append({'Number': number, 'Category': category, 'row': row_number})
         return rows, rejected
 

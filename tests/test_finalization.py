@@ -6,6 +6,7 @@ import types
 import unittest
 import urllib.error
 import urllib.request
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +14,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import Automation
+import date_utils
 import license_check
+import Phone_generator
 import Upload_consent
 
 
@@ -289,7 +292,102 @@ class LocalServerTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
 
 
+class DuplicateImportTests(unittest.TestCase):
+    def test_generated_dates_are_recent_past_weekdays(self):
+        today = date(2026, 12, 30)
+
+        generated = date_utils.random_past_weekday_date(today=today)
+        generated_date = date.fromisoformat(generated)
+
+        self.assertGreaterEqual((today - generated_date).days, 1)
+        self.assertLessEqual((today - generated_date).days, 60)
+        self.assertNotEqual(generated_date.weekday(), 6)
+
+    def test_pasted_duplicate_numbers_are_kept(self):
+        lines = []
+        for index in range(38):
+            lines.append(f"{7000000000 + index} Real Estate")
+        lines.extend([
+            "7000000000 Real Estate",
+            "7000000001 Real Estate",
+            "7000000002 Real Estate",
+        ])
+
+        generator = Phone_generator.PhoneNumberGenerator.__new__(
+            Phone_generator.PhoneNumberGenerator
+        )
+        records, rejected = generator.parse_pasted_numbers("\n".join(lines))
+
+        self.assertEqual(len(records), 41)
+        self.assertEqual(rejected, [])
+        self.assertEqual(
+            sum(record["Number"] == "7000000000" for record in records),
+            2,
+        )
+
+    def test_automation_does_not_deduplicate_input_records(self):
+        records = [
+            {"number": "9876543210", "name": "First", "category": "Real Estate"},
+            {"number": "9876543210", "name": "Second", "category": "Real Estate"},
+        ]
+
+        kept, duplicates = Automation.dedupe_records(records)
+
+        self.assertEqual(kept, records)
+        self.assertEqual(duplicates, [])
+
+    def test_existing_screenshot_gets_a_new_path_for_reruns(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch.object(Automation, "OUTPUT_DIR", Path(temporary_directory)):
+                existing_screenshot = (
+                    Path(temporary_directory)
+                    / "Real Estate"
+                    / "9876543210.png"
+                )
+                existing_screenshot.parent.mkdir()
+                existing_screenshot.touch()
+
+                self.assertTrue(
+                    Automation.record_screenshot_exists(
+                        "Real Estate", "9876543210"
+                    )
+                )
+                self.assertEqual(
+                    Automation.screenshot_path("Real Estate", "9876543210").name,
+                    "9876543210_2.png",
+                )
+
+
+class OutputCleanupTests(unittest.TestCase):
+    def test_clears_output_contents_without_removing_parent_files(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            output_dir = root / "output"
+            screenshots = output_dir / "Real Estate"
+            screenshots.mkdir(parents=True)
+            (screenshots / "9876543210.png").touch()
+            (output_dir / "processing_report.csv").touch()
+            (output_dir / "automation.log").touch()
+            (root / "data.txt").write_text("new data", encoding="utf-8")
+
+            Phone_generator.clear_output_directory(output_dir)
+
+            self.assertTrue(output_dir.is_dir())
+            self.assertEqual(list(output_dir.iterdir()), [])
+            self.assertEqual((root / "data.txt").read_text(encoding="utf-8"), "new data")
+
+
 class UploadEmailTests(unittest.TestCase):
+    def test_duplicate_pending_rows_are_each_eligible_for_upload(self):
+        pending = ["9876543210", "9876543210", "1234567890"]
+        blocked = {}
+
+        self.assertEqual(Upload_consent.next_unhandled_number(pending, blocked), "9876543210")
+        blocked["9876543210"] = 1
+        self.assertEqual(Upload_consent.next_unhandled_number(pending, blocked), "9876543210")
+        blocked["9876543210"] = 2
+        self.assertEqual(Upload_consent.next_unhandled_number(pending, blocked), "1234567890")
+
     def test_prompts_for_selected_email_each_run(self):
         with (
             patch.object(Upload_consent, "LOGIN_EMAIL", ""),

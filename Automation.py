@@ -15,6 +15,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
+from date_utils import random_past_weekday_date
 from playwright_runtime import configure_browser_path
 
 configure_browser_path()
@@ -203,17 +204,7 @@ def stop_local_http_server(server, thread):
 
 
 def dedupe_records(records: list[dict]) -> tuple[list[dict], list[dict]]:
-    seen = set()
-    unique = []
-    duplicates = []
-    for r in records:
-        if r["number"] in seen:
-            logging.error("Duplicate number in data.txt: %s (%s)", r["number"], r["name"])
-            duplicates.append(r)
-            continue
-        seen.add(r["number"])
-        unique.append(r)
-    return unique, duplicates
+    return records, []
 
 
 def category_key(value: str) -> str:
@@ -276,15 +267,24 @@ def resolve_category_page(category: str) -> dict | None:
     return None
 
 
-def screenshot_path(category: str, number: str) -> Path:
+def screenshot_path(category: str, number: str, occurrence: int = 1) -> Path:
     safe_category = safe_category_name(category)
     safe_number = re.sub(r"\D", "", number) or "unknown"
     folder = OUTPUT_DIR / safe_category
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{safe_number}.png"
-    if path.exists():
-        raise FileExistsError(f"A screenshot already exists for number {safe_number}: {path}")
+    filename = safe_number if occurrence <= 1 else f"{safe_number}_{occurrence}"
+    path = folder / f"{filename}.png"
+    suffix = 2
+    while path.exists():
+        path = folder / f"{safe_number}_{suffix}.png"
+        suffix += 1
     return path
+
+
+def record_screenshot_exists(category: str, number: str, occurrence: int = 1) -> bool:
+    safe_number = re.sub(r"\D", "", number) or "unknown"
+    filename = safe_number if occurrence <= 1 else f"{safe_number}_{occurrence}"
+    return (OUTPUT_DIR / safe_category_name(category) / f"{filename}.png").is_file()
 
 
 def safe_category_name(category: str) -> str:
@@ -302,7 +302,9 @@ def resolved_category_name(target: dict) -> str:
 
 
 def record_key(record: dict) -> str:
-    return f"{record['number']}|{category_key(record['category'])}"
+    base = f"{record['number']}|{category_key(record['category'])}"
+    occurrence = record.get("_occurrence", 1)
+    return base if occurrence <= 1 else f"{base}|{occurrence}"
 
 
 def append_report(record: dict, status: str, page: str = "", screenshot: str = "", error: str = "") -> None:
@@ -490,13 +492,16 @@ async def run(headless: bool = False):
         print("No valid records found in data.txt. Exiting.")
         return
 
-    records, duplicate_records = dedupe_records(raw_records)
+    records = raw_records
     processed_numbers = load_processed_numbers()
-    for duplicate in duplicate_records:
-        append_report(duplicate, "FAILED", error="Duplicate phone number in data.txt")
-    counts = {"SUCCESS": 0, "FAILED": len(duplicate_records), "SKIPPED": 0}
+    counts = {"SUCCESS": 0, "FAILED": 0, "SKIPPED": 0}
+    occurrence_counts = {}
+    for record in records:
+        base_key = f"{record['number']}|{category_key(record['category'])}"
+        occurrence_counts[base_key] = occurrence_counts.get(base_key, 0) + 1
+        record["_occurrence"] = occurrence_counts[base_key]
     print(f"\nTotal parsed: {len(raw_records)}")
-    print(f"Unique in this file: {len(records)}")
+    print(f"Records to process: {len(records)}")
     tracker_backup_created = False
     used_sites: dict = {}
 
@@ -513,6 +518,7 @@ async def run(headless: bool = False):
         async with async_playwright() as p:
             for record in records:
                 record["category"] = record.get("category") or "Real Estate"
+                record["date"] = random_past_weekday_date()
                 target = resolve_category_page(record["category"])
                 if target is None:
                     error = f"No matching HTML page/category found for {record['category']!r}"
@@ -524,14 +530,6 @@ async def run(headless: bool = False):
 
                 key = record_key(record)
                 output_category = resolved_category_name(target)
-                category_output = OUTPUT_DIR / safe_category_name(output_category)
-                safe_number = re.sub(r"\D", "", record["number"])
-                canonical_shot = category_output / f"{safe_number}.png"
-                if canonical_shot.exists():
-                    logging.info("Skipped previously processed record %s (%s)", record["number"], record["category"])
-                    append_report(record, "SKIPPED", str(target["path"]), str(canonical_shot))
-                    counts["SKIPPED"] += 1
-                    continue
 
                 page = None
                 screenshot = ""
@@ -559,7 +557,7 @@ async def run(headless: bool = False):
                             }"""
                         )
 
-                    screenshot_pathname = screenshot_path(output_category, record["number"])
+                    screenshot_pathname = screenshot_path(output_category, record["number"], record["_occurrence"])
                     screenshot = str(screenshot_pathname)
                     await screenshot_full_page(page, screenshot_pathname)
                     processed_numbers.add(key)
@@ -567,10 +565,6 @@ async def run(headless: bool = False):
                         backup_tracker_file()
                         tracker_backup_created = True
                     save_processed_numbers(processed_numbers)
-                    for old_screenshot in existing_number_screenshots(safe_number):
-                        if old_screenshot != screenshot_pathname:
-                            old_screenshot.unlink()
-                            logging.info("Removed duplicate screenshot for %s: %s", safe_number, old_screenshot)
                     logging.info(
                         "Processed number=%s category=%s page=%s screenshot=%s",
                         record["number"], record["category"], target["path"], screenshot,
